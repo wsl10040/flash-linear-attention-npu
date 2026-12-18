@@ -7,11 +7,13 @@
 
 #include "chunk_fwd_h_cube.h"
 #include "chunk_fwd_h_vec.h"
+#include "chunk_fwd_h_cp_mixed_vec.h"
 
 namespace GDN {
 
 // The compact sequence index addresses scratch. Only public state pointers
 // need a displacement back to the original sequence (including empty slots).
+template <bool STATE_FP32>
 __aicore__ inline FwdHSequenceSpan FwdHCpSequence(const FwdHKernelArgs &args, uint32_t compact,
                                                   uint64_t &stateDelta)
 {
@@ -29,7 +31,8 @@ __aicore__ inline FwdHSequenceSpan FwdHCpSequence(const FwdHKernelArgs &args, ui
     span.length = static_cast<uint32_t>(cu.GetValue(original + 1)) - span.tokenBegin;
     span.chunkCount = FwdHCeilDiv(span.length, FWD_H_CHUNK);
     span.chunkPrefix = static_cast<uint32_t>(map[2 * compact + 1]);
-    stateDelta = static_cast<uint64_t>(original - compact) * args.tiling.vNumHead * FWD_H_STATE_FP32_BYTES;
+    constexpr uint32_t bytes = STATE_FP32 ? FWD_H_STATE_FP32_BYTES : FWD_H_STATE_BF16_BYTES;
+    stateDelta = static_cast<uint64_t>(original - compact) * args.tiling.vNumHead * bytes;
     return span;
 }
 
@@ -225,15 +228,229 @@ __aicore__ inline void FwdHCpPass(const FwdHKernelArgs &args,
     AscendC::PipeBarrier<PIPE_ALL>();
 }
 
-template <typename GateT, typename CpPolicy, bool STATE_V_FIRST>
-__aicore__ inline void RunFwdHCpArch22(const FwdHKernelArgs &args)
+struct FwdHCpMixedMemory {
+    uint64_t stride;
+    GM_ADDR transform;
+    GM_ADDR response;
+    GM_ADDR seed;
+    GM_ADDR identity;
+    GM_ADDR carry;
+    GM_ADDR product;
+    GM_ADDR zero;
+
+    __aicore__ explicit FwdHCpMixedMemory(const FwdHKernelArgs &args)
+    {
+        const uint32_t segments = args.tiling.cpSegments;
+        stride = static_cast<uint64_t>(args.tiling.batch) * args.tiling.vNumHead * FWD_H_STATE_FP32_BYTES;
+        transform = args.workspace + args.tiling.cpWorkspaceOffset;
+        response = transform + (segments - 2) * stride;
+        seed = response + (segments - 2) * stride;
+        identity = seed + (segments - 1) * (stride / 2);
+        carry = identity + stride;
+        product = carry + stride;
+        zero = product + stride;
+    }
+};
+
+class FwdHCpMixedPrefix {
+    static constexpr uint32_t HALF = FWD_H_K * FWD_H_V / 2;
+    static constexpr uint32_t ZERO_HALF = FWD_H_CHUNK * FWD_H_V / 2;
+public:
+    __aicore__ inline void Init(uint32_t core, uint32_t sub)
+    {
+        offset_ = (static_cast<uint64_t>(core) * 2 + sub) * HALF;
+        GetTPipePtr()->InitBuffer(buffer_, 80 * 1024);
+        x_ = buffer_.Get<float>();
+        y_ = x_[HALF];
+        seed_ = buffer_.Get<bfloat16_t>()[4 * HALF];
+    }
+
+    __aicore__ inline void Constants(const FwdHCpMixedMemory &mem, uint32_t core, uint32_t sub)
+    {
+        AscendC::Duplicate(x_, 0.0f, HALF);
+        AscendC::PipeBarrier<PIPE_ALL>();
+        for (uint32_t r = 0; r < FWD_H_K / 2; ++r) {
+            x_.SetValue(r * (FWD_H_K + 1) + sub * (FWD_H_K / 2), 1.0f);
+        }
+        auto id = GetTPipePtr()->FetchEventID(AscendC::HardEvent::S_MTE3);
+        AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(id);
+        AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(id);
+        AscendC::DataCopy(FwdHCpGm<float>(mem.identity, offset_), x_, HALF);
+        if (core == 0) {
+            AscendC::Duplicate(seed_, static_cast<bfloat16_t>(0), ZERO_HALF);
+            AscendC::PipeBarrier<PIPE_ALL>();
+            AscendC::DataCopy(FwdHCpGm<bfloat16_t>(mem.zero, sub * ZERO_HALF), seed_, ZERO_HALF);
+        }
+        AscendC::PipeBarrier<PIPE_ALL>();
+    }
+
+    __aicore__ inline void Expand(const FwdHCpMixedMemory &mem)
+    {
+        AscendC::DataCopy(seed_, FwdHCpGm<bfloat16_t>(mem.seed, offset_), HALF);
+        AscendC::PipeBarrier<PIPE_ALL>();
+        AscendC::Cast(x_, seed_, AscendC::RoundMode::CAST_NONE, HALF);
+        AscendC::PipeBarrier<PIPE_ALL>();
+        AscendC::DataCopy(FwdHCpGm<float>(mem.carry, offset_), x_, HALF);
+        AscendC::PipeBarrier<PIPE_ALL>();
+    }
+
+    __aicore__ inline void Add(const FwdHCpMixedMemory &mem, uint32_t p, bool more)
+    {
+        AscendC::DataCopy(x_, FwdHCpGm<float>(mem.product, offset_), HALF);
+        AscendC::DataCopy(y_, FwdHCpGm<float>(mem.response + (p - 1) * mem.stride, offset_), HALF);
+        AscendC::PipeBarrier<PIPE_ALL>();
+        AscendC::Add(x_, x_, y_, HALF);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Cast(seed_, x_, AscendC::RoundMode::CAST_RINT, HALF);
+        AscendC::PipeBarrier<PIPE_ALL>();
+        if (more) {
+            AscendC::DataCopy(FwdHCpGm<float>(mem.carry, offset_), x_, HALF);
+        }
+        AscendC::DataCopy(FwdHCpGm<bfloat16_t>(mem.seed + p * (mem.stride / 2), offset_), seed_, HALF);
+        AscendC::PipeBarrier<PIPE_ALL>();
+    }
+
+private:
+    uint64_t offset_ = 0;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> buffer_{};
+    AscendC::LocalTensor<float> x_, y_;
+    AscendC::LocalTensor<bfloat16_t> seed_;
+};
+
+template <typename GateT, typename Policy, bool VK, bool HANDOFF = false>
+__aicore__ inline void FwdHCpMixedScan(const FwdHKernelArgs &args, const FwdHWorkUnit &unit, bool discard = false)
 {
-    if ASCEND_IS_AIV {
-        if (args.tiling.storeFinalState && args.tiling.isVariedLen &&
-            args.tiling.batch < args.tiling.tokenBatch) {
-            FwdHStoreEmptyStates<float>(args);
+    AscendC::TPipe pipe;
+    if ASCEND_IS_AIC {
+        constexpr bool pFloat = Policy::STATE_FP32 || Policy::GATE_MODE == FwdHGateMode::SCALAR_G;
+        ChunkFwdHCubeArch22<Policy, VK, Policy::STATE_FP32, pFloat> cube;
+        cube.Init(args);
+        cube.ProcessCp(unit);
+        if constexpr (HANDOFF) {
+            AscendC::CrossCoreWaitFlag<0x2, PIPE_FIX>(FWD_H_ROUND_DONE_FLAG);
+            AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(FWD_H_ROUND_ACK_FLAG);
         }
     }
+    if ASCEND_IS_AIV {
+        FwdHCpMixedVec<GateT, Policy, VK> vec;
+        vec.Run(args, unit, discard);
+        if constexpr (HANDOFF) {
+            AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(FWD_H_ROUND_DONE_FLAG);
+            AscendC::CrossCoreWaitFlag<0x2, PIPE_V>(FWD_H_ROUND_ACK_FLAG);
+        }
+    }
+    AscendC::PipeBarrier<PIPE_ALL>();
+}
+
+template <typename GateT, typename Policy, bool VK>
+__aicore__ inline void FwdHCpMixed(const FwdHKernelArgs &args)
+{
+    using Formal = FwdHCompilePolicy<Policy::GATE_MODE, Policy::USE_EXP2, false, true>;
+    using Summary = FwdHCompilePolicy<Policy::GATE_MODE, Policy::USE_EXP2, true, true>;
+    uint32_t core = AscendC::GetBlockIdx();
+    uint32_t sub = 0;
+    if ASCEND_IS_AIV {
+        core /= AscendC::GetSubBlockNum();
+        sub = AscendC::GetSubBlockIdx();
+    }
+    const uint32_t heads = args.tiling.vNumHead;
+    const uint32_t chains = args.tiling.batch * heads;
+    const uint32_t group = core / chains;
+    const uint32_t chain = core % chains;
+    const uint32_t segments = args.tiling.cpSegments;
+    const FwdHCpMixedMemory mem(args);
+    if ASCEND_IS_AIV {
+        if (core < chains) {
+            AscendC::TPipe pipe;
+            FwdHCpMixedPrefix prefix;
+            prefix.Init(core, sub);
+            prefix.Constants(mem, core, sub);
+        }
+    }
+    AscendC::SyncAll<false>();
+
+    uint64_t stateDelta = 0;
+    const auto seq = FwdHCpSequence<false>(args, chain / heads, stateDelta);
+    FwdHWorkUnit unit{seq, FwdHBuildHeadRange<Policy::GATE_MODE>(args.tiling, chain % heads, 1)};
+    FwdHCpSetSequence(unit, seq.chunkCount, seq.length, segments, group);
+    // The mixed scan keeps state in UB. Its otherwise unused kDecay slots
+    // hold two private H snapshots and one discarded BF16 terminal state.
+    GM_ADDR scratch = args.workspace + args.tiling.kDecayWorkspaceOffset +
+        static_cast<uint64_t>(core) * FWD_H_AIC_HEAD_SLOTS * FWD_H_STATE_FP32_BYTES;
+    FwdHKernelArgs local = args;
+    local.tiling.gatedEngine = 0;
+    local.tiling.storeFinalState = true;
+    if (group == 0) {
+        if (local.tiling.useInitialState) {
+            local.initialState += stateDelta;
+        }
+        local.finalState = mem.seed;
+        FwdHCpMixedScan<GateT, Formal, VK>(local, unit);
+    } else {
+        local.h = scratch;
+        local.tiling.useInitialState = false;
+        local.finalState = mem.response + (group - 1) * mem.stride;
+        FwdHCpMixedScan<GateT, Summary, VK, true>(local, unit);
+        local.tiling.useInitialState = true;
+        local.initialState = mem.identity;
+        local.finalState = mem.transform + (group - 1) * mem.stride;
+        local.u = mem.zero;
+        local.tiling.cpZeroU = true;
+        FwdHCpMixedScan<GateT, Summary, VK>(local, unit);
+    }
+    AscendC::SyncAll<false>();
+
+    if ASCEND_IS_AIV {
+        if (core < chains) {
+            AscendC::TPipe pipe;
+            FwdHCpMixedPrefix prefix;
+            prefix.Init(core, sub);
+            prefix.Expand(mem);
+        }
+    }
+    AscendC::SyncAll<false>();
+    for (uint32_t p = 1; p + 1 < segments; ++p) {
+        if ASCEND_IS_AIC {
+            if (core < chains) {
+                const uint64_t offset = static_cast<uint64_t>(core) * FWD_H_STATE_FP32_BYTES;
+                GM_ADDR m = mem.transform + (p - 1) * mem.stride + offset;
+                GM_ADDR s = mem.carry + offset;
+                AscendC::TPipe pipe;
+                ChunkFwdHCubeArch22<Summary, VK> cube;
+                cube.Init(args);
+                cube.MergeCpFp32(VK ? s : m, VK ? m : s, mem.product + offset);
+                AscendC::PipeBarrier<PIPE_ALL>();
+            }
+        }
+        AscendC::SyncAll<false>();
+        if ASCEND_IS_AIV {
+            if (core < chains) {
+                AscendC::TPipe pipe;
+                FwdHCpMixedPrefix prefix;
+                prefix.Init(core, sub);
+                prefix.Add(mem, p, p + 2 < segments);
+            }
+        }
+        AscendC::SyncAll<false>();
+    }
+
+    unit.sequence = seq;
+    FwdHCpSetSequence(unit, seq.chunkCount, seq.length, segments, group + 1);
+    local = args;
+    local.h += static_cast<uint64_t>((unit.sequence.tokenBegin - seq.tokenBegin) / FWD_H_CHUNK) *
+        heads * FWD_H_STATE_BF16_BYTES;
+    local.tiling.gatedEngine = 0;
+    local.tiling.storeFinalState = true;
+    local.tiling.useInitialState = true;
+    local.initialState = mem.seed + group * (mem.stride / 2);
+    const bool discard = group + 2 != segments || !args.tiling.storeFinalState;
+    local.finalState = discard ? scratch + 2 * FWD_H_STATE_BF16_BYTES : args.finalState + stateDelta;
+    FwdHCpMixedScan<GateT, Formal, VK>(local, unit, discard);
+}
+
+template <typename GateT, typename CpPolicy, bool STATE_V_FIRST>
+__aicore__ inline void FwdHCpFp32(const FwdHKernelArgs &args)
+{
     // CP maps at most two heads to a core, even for packed sequences.
     // Each AIV owns one local slot, so the larger T16 tiles are safe.
     uint32_t core = AscendC::GetBlockIdx();
@@ -266,7 +483,7 @@ __aicore__ inline void RunFwdHCpArch22(const FwdHKernelArgs &args)
     const uint32_t segment = summary.segment;
     FwdHWorkUnit unit{};
     uint64_t summaryDelta = 0;
-    unit.sequence = FwdHCpSequence(args, summary.batch, summaryDelta);
+    unit.sequence = FwdHCpSequence<true>(args, summary.batch, summaryDelta);
     const uint32_t summaryTokenBegin = unit.sequence.tokenBegin;
     FwdHCpSetSequence(unit, unit.sequence.chunkCount, unit.sequence.length, segments, segment);
     unit.headRound = FwdHBuildHeadRange<CpPolicy::GATE_MODE>(
@@ -333,7 +550,7 @@ __aicore__ inline void RunFwdHCpArch22(const FwdHKernelArgs &args)
     const FwdHCpCoreWorkArch22 replay =
         FwdHCpBuildCoreWork(core, coreCount, segments, batches, heads, true);
     uint64_t replayDelta = 0;
-    unit.sequence = FwdHCpSequence(args, replay.batch, replayDelta);
+    unit.sequence = FwdHCpSequence<true>(args, replay.batch, replayDelta);
     const uint32_t sequenceTokenBegin = unit.sequence.tokenBegin;
     FwdHCpSetSequence(unit, unit.sequence.chunkCount, unit.sequence.length, segments, replay.segment);
     unit.headRound = FwdHBuildHeadRange<CpPolicy::GATE_MODE>(
@@ -350,6 +567,23 @@ __aicore__ inline void RunFwdHCpArch22(const FwdHKernelArgs &args)
         ? args.finalState + replayDelta : mem.b + replay.segment * mem.headsBytes;
     // Segment zero's public H/v_new already came from its first summary pass.
     FwdHCpPass<GateT, CpPolicy, STATE_V_FIRST>(local, unit);
+}
+
+template <typename GateT, typename Policy, bool STATE_V_FIRST>
+__aicore__ inline void RunFwdHCpArch22(const FwdHKernelArgs &args)
+{
+    if ASCEND_IS_AIV {
+        if (args.tiling.storeFinalState && args.tiling.isVariedLen &&
+            args.tiling.batch < args.tiling.tokenBatch) {
+            using StateT = std::conditional_t<Policy::STATE_FP32, float, bfloat16_t>;
+            FwdHStoreEmptyStates<StateT>(args);
+        }
+    }
+    if constexpr (Policy::STATE_FP32) {
+        FwdHCpFp32<GateT, Policy, STATE_V_FIRST>(args);
+    } else {
+        FwdHCpMixed<GateT, Policy, STATE_V_FIRST>(args);
+    }
 }
 
 } // namespace GDN

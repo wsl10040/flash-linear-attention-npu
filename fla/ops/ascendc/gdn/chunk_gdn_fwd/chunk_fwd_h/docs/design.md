@@ -356,7 +356,7 @@ A5 的 P/D 走 L0C->AIV UB，不消费对应的 P/D GM scratch；为保持跨架
 `USE_GK`、`USE_EXP2`、`STATE_FP32`、`STATE_V_FIRST`、`STORE_FINAL`、`DENSE_T16`。
 物理 V 固定为 128。普通路径保留 V_DIM=128 的 128 个模板组合。A2 的 Host 在
 CP 计划成立时传 V_DIM=0，设备入口通过 `if constexpr (V_DIM == 0)` 单独实例化 CP。
-CP 固定 `STATE_FP32=1`，对 gate dtype、g/gk、exp/exp2 和布局做编译期特化，共 16 个组合。
+CP 对 gate dtype、g/gk、exp/exp2、state dtype 和布局做编译期特化，共 32 个组合。
 `STORE_FINAL` 和 `DENSE_T16` 两个 key 字段固定传 0。内部扫描仍要写入段状态，用户是否请求末态由原始
 `tiling.storeFinalState` 控制，仅影响空序列补写和末段的输出目标。
 
@@ -375,16 +375,15 @@ state dtype 的模板选择保持运行语义优先级：存在 `initial_state` 
 
 ### 准入与分核
 
-Host 仅在 `DAV_2201` 且按第 9 节解析出的 state 类型为 FP32 时调用
-[PlanCp](../op_host/chunk_fwd_h_tiling_processor.h)。BF16 state 始终沿用普通扫描，
-保留逐 chunk 的状态舍入。gate 类型不影响 CP 准入。
+Host 仅在 `DAV_2201` 上调用 [PlanCp](../op_host/chunk_fwd_h_tiling_processor.h)。
 设 `C` 为可用 AIC 数，`A` 为非空序列数（定长时为 B），`L=A*HV` 为链数，
 `N_min` 为最短非空序列的 chunk 数，`J` 为段数。g 和 gk 使用相同的准入条件。
 
 ```text
 0 < L ≤ floor(C/2) 且 N_min ≥ 80 且 (10*L ≤ 3*C 或 N_min ≥ 128)
 Q = A * ceil(HV/2)
-J = min(floor(N_min/16) - 1, floor(C/Q))
+J = min(floor(N_min/16) - 1, floor(C/Q))       # FP32 state
+J = min(floor(N_min/16) - 1, 1 + floor(C/L))   # BF16 state
 J ≥ 3，blockDim = min(C, (J-1)*L)
 ```
 
@@ -400,13 +399,19 @@ BSND 寻址，token 步长为 `HK*128` 个元素，`w/u/g/gk` 保持 head-major 
 
 摘要与重算各分 `J-1` 组，组号 `r` 从 0 开始，分别处理段 `r` 和 `r+1`。
 
-每组先分 `Q` 个 AIC，每核处理同一序列的一个或两个连续 head。余核用于把双 head
-拆为单 head，摘要优先扩首组，重算优先扩尾组。每个 AIV 至多处理一个 head，定长与
-变长扫描内部均使用 T16。
+- **FP32 state** 每组先分 `Q` 个 AIC，每核处理同一序列的一个或两个连续 head。
+  余核用于把双 head 拆为单 head，摘要优先扩首组，重算优先扩尾组。每个 AIV
+  至多处理一个 head，定长与变长扫描内部均使用 T16。
+- **BF16 state** 每组分 `L` 个 AIC，每核处理一条链，`core=r*L+seq*HV+hv`。
+  [混合精度扫描](../op_kernel/arch22/chunk_fwd_h_cp_mixed_vec.h) 中，两个 AIV 各负责最多
+  32 个 token 和 64 行物理状态。尾块中没有有效 token 的 AIV 仍参与同步和状态更新。
 
 以 g-only 的 `C=20, B=1, HK=4, HV=8, T=11264` 为例，`N=176`，`L=8`，`Q=4`。
-五段长度分别为 58、27、27、27、37 个 chunk，blockDim 为 20。摘要四组分别使用
-8、4、4、4 个 AIC，重算四组分别使用 4、4、4、8 个 AIC。
+
+| StateT | 段长（chunk） | blockDim | 摘要各组 AIC 数 | 重算各组 AIC 数 |
+| --- | --- | ---: | --- | --- |
+| FP32 | 58 / 27 / 27 / 27 / 37 | 20 | 8 / 4 / 4 / 4 | 4 / 4 / 4 / 8 |
+| BF16 | 88 / 44 / 44 | 16 | 8 / 8 | 8 / 8 |
 
 ### 段摘要、前缀与重算
 
@@ -428,20 +433,30 @@ S_{p+1}^T = S_p^T @ M_p^T + B_p^T  # VK，按物理顺序计算
 3. **重算阶段**从各段入口（seed）并行扫描段 `1..J-1` 的真实输入，写本段 `h/v_new`。
    仅尾段在请求时写公开末态。即使未请求末态，段内扫描也执行最后一块的 Stage2/Stage3。
 
-各段使用 FP32 递推。Cube 直接读取 `M[p]` 和 `seed[p]`，AIV 将加法结果写入 FP32
-`seed[p+1]`，供下一轮和重算读取。摘要仍将 H 和 right 舍入为 BF16，段变换只近似满足
-仿射关系。误差可能随段长和门控放大，影响 `h`、`v_new` 和 `final_state`。
+| StateT | 首段与重算 | 中间段摘要 | 前缀乘法与段入口 |
+| --- | --- | --- | --- |
+| FP32 | FP32 递推 | FP32 递推 | Cube 直接读取 `M[p]` 和 `seed[p]`。AIV 将加法结果写入 FP32 `seed[p+1]`，供下一轮和重算读取 |
+| BF16 | 每块更新后舍入为 BF16，g 的 P 为 FP32，gk 的 P 为 BF16 | P 与递推状态均为 FP32 | `S_1` 扩为 FP32，加法结果以 FP32 传给下一轮，另舍入一份 BF16 seed 供重算 |
+
+两条路径的摘要均将 H 和 right 舍入为 BF16，BF16 state 路径在摘要阶段还省去了逐块
+状态舍入。因此，段变换只近似满足仿射关系。误差可能随段长和门控放大，影响
+`h`、`v_new` 和 `final_state`。
 
 ### 存储与同步
 
-令 `F=L*128*128*4` 字节，表示所有链各存一份 FP32 矩阵的大小。从 `cpWorkspaceOffset`
-起依次存放 `M/B/seed`（各 `J*F`）、单位阵和乘积（各 `F`），末尾另预留 16 KiB 零 U。
-各段按段号 `p` 索引，段内按 `seq*HV+hv` 寻址。摘要暂用本段 `h` 存快照，重算时覆盖。
-前缀结束后 `B[p]` 可接收丢弃的段末态。
+令 `F=L*128*128*4` 字节，表示所有链各存一份 FP32 矩阵的大小。下表各区从
+`cpWorkspaceOffset` 起顺序排列，每槽按 `seq*HV+hv` 索引，末尾另预留 16 KiB 零 U。
 
-扫描和前缀分时复用片上空间。前缀每个 AIV 使用 128 KiB UB，乘积和 `B_p` 各占
-64 KiB，加法结果覆盖乘积。前缀矩阵乘使用 128 KiB L1、各 32 KiB L0A/L0B 和 16 KiB L0C。
+| StateT | 各区大小（按地址递增） | 槽号与复用 |
+| --- | --- | --- |
+| FP32 | `M/B/seed` 各 `J*F`，单位阵 `F`，乘积 `F` | 各槽按段号 `p` 索引。摘要暂用本段 `h` 存快照，重算时覆盖。前缀结束后 `B[p]` 可接收丢弃的段末态 |
+| BF16 | `M/B` 各 `(J-2)*F`，seed `(J-1)*F/2`，单位阵、FP32 前缀状态和乘积各 `F` | 摘要与入口按 `p-1` 索引。另复用每核 kDecay 区的前 96 KiB，存放摘要扫描交替使用的两份 BF16 H 和一份私有末态 |
 
-段内 mode 2 的 P、D、right 和 H 分别使用 ID 0、2、4、6。所有启动核在常量初始化后、
-摘要完成后各执行一次 `SyncAll<false>()`，每轮前缀乘法和加法后再各执行一次，共
-`2*J-2` 次。前缀阶段无计算任务的核也必须参与。
+扫描和前缀分时复用片上空间。FP32 前缀每个 AIV 使用 128 KiB UB，乘积和 `B_p` 各占
+64 KiB，加法结果覆盖乘积。BF16 路径的扫描使用 120 KiB UB，前缀使用 80 KiB UB。
+两条路径的前缀矩阵乘均使用 128 KiB L1、各 32 KiB L0A/L0B 和 16 KiB L0C。
+
+段内 mode 2 的 P、D、right 和 H 分别使用 ID 0、2、4、6。BF16 路径在两次摘要扫描间
+用 ID 8 完成 DONE/ACK 后复用私有 H。所有启动核在常量初始化后、摘要完成后各执行一次
+`SyncAll<false>()`，每轮前缀乘法和加法后再各执行一次。FP32 路径共 `2*J-2` 次，
+BF16 路径在扩展 `S_1` 后额外同步一次，共 `2*J-1` 次。前缀阶段无计算任务的核也必须参与。

@@ -27,7 +27,8 @@
 
 namespace GDN {
 
-template <typename CompilePolicy, bool STATE_V_FIRST>
+template <typename CompilePolicy, bool STATE_V_FIRST, bool CP_RING_H = false,
+          bool P_FP32 = CompilePolicy::STATE_FP32>
 class ChunkFwdHCubeArch22 {
 public:
     __aicore__ inline void Init(const FwdHKernelArgs &args)
@@ -150,7 +151,7 @@ public:
 
 private:
     using ArchTag = Catlass::Arch::AtlasA2;
-    using PType = std::conditional_t<CompilePolicy::STATE_FP32, float, bfloat16_t>;
+    using PType = std::conditional_t<P_FP32, float, bfloat16_t>;
     using LayoutW = Catlass::layout::RowMajor;
     using LayoutH = std::conditional_t<STATE_V_FIRST, Catlass::layout::ColumnMajor,
                                        Catlass::layout::RowMajor>;
@@ -343,6 +344,9 @@ private:
     __aicore__ inline uint64_t HOffset(const FwdHWorkUnit &unit, const FwdHChunkSpan &chunk,
                                        const FwdHHeadBinding &head) const
     {
+        if constexpr (CP_RING_H) {
+            return (chunk.chunk & 1U) * FWD_H_K * FWD_H_V;
+        }
         return FwdHHOffset(args_.tiling, unit.sequence, head.hv, chunk.globalChunk);
     }
 

@@ -155,12 +155,12 @@ __global__ __aicore__ void chunk_fwd_h(
     args.tiling.gatedEngine = static_cast<uint32_t>(tilingData->gatedEngine);
     if constexpr (V_DIM == 0) {
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
-        static_assert(STATE_FP32, "A2 CP requires FP32 state");
         args.tiling.cpSegments = static_cast<uint32_t>(tilingData->cpSegments);
         args.tiling.cpWorkspaceOffset = static_cast<uint64_t>(tilingData->cpWorkspaceOffset);
         using GateT = typename GDN::FwdHGateDTypeTraits<D_T_G>::type;
+        // Only the FP32 scan uses the single-slot T16 vector layout.
         using CpPolicy = GDN::FwdHCompilePolicy<
-            USE_GK ? GDN::FwdHGateMode::KEY_GK : GDN::FwdHGateMode::SCALAR_G, USE_EXP2, STATE_FP32, true, true>;
+            USE_GK ? GDN::FwdHGateMode::KEY_GK : GDN::FwdHGateMode::SCALAR_G, USE_EXP2, STATE_FP32, true, STATE_FP32>;
         GDN::RunFwdHCpArch22<GateT, CpPolicy, STATE_V_FIRST>(args);
 #endif
     } else {

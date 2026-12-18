@@ -182,9 +182,8 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
     tilingCtx.gatedEligible = useG &&
         ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_2201;
     tilingCtx.libApiWorkSpaceSize = ascendcPlatform.GetLibApiWorkSpaceSize();
-    // BF16 state must round after every chunk, including at segment boundaries.
-    tilingCtx.cpEligible = ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_2201 &&
-        resolvedStateDataType == ge::DT_FLOAT;
+    tilingCtx.cpStateFp32 = resolvedStateDataType == ge::DT_FLOAT;
+    tilingCtx.cpEligible = ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_2201;
 
     // P1: per-sequence chunk counts (ListInt attr #11, built by l0op from the
     // host-readable cu_seqlens). Empty/absent list keeps the uniform partition.
@@ -272,7 +271,8 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
 
     OP_LOGD(context->GetNodeName(),
             "ChunkFwdH plan path=%s chains=%ld minChunks=%lu segments=%ld block=%u offset=%ld bytes=%zu key=%lu",
-            cpArch22 ? "cp_fp32" : (plainTiling.gatedEngine ? "gated" : "generic"),
+            cpArch22 ? (tilingCtx.cpStateFp32 ? "cp_fp32" : "cp_bf16_mixed") :
+                (plainTiling.gatedEngine ? "gated" : "generic"),
             plainTiling.batch * plainTiling.vNumHead, static_cast<unsigned long>(cpMinChunks),
             plainTiling.cpSegments, blockDim,
             plainTiling.cpWorkspaceOffset, workspaceSize, static_cast<unsigned long>(tilingKey));

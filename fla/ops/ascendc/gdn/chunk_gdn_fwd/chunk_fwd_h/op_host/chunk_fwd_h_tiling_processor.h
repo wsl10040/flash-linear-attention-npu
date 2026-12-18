@@ -70,6 +70,7 @@ struct ChunkFwdHTilingContext {
     // blockDim 恒 aicCoreNum（gated 调度要求全核参与，收缩会致 flag 配对残缺）。
     bool gatedEligible = false;
     bool cpEligible = false;
+    bool cpStateFp32 = true;
     // 链摊满 soc 门控：由 tiling.cpp 注入（DAV_2201 白名单，A5 恒 false）。
     bool spreadChainsAllowed = false;
 };
@@ -173,7 +174,9 @@ public:
             const size_t chainBytes = static_cast<size_t>(tiling.batch) * ctx_.vNumHead *
                 kHeadDim * vHeadDim * sizeof(float);
             // FP32: M, B and seeds per segment, plus identity and product.
-            const size_t matrices = (3 * segments + 2) * chainBytes;
+            // BF16: M/B for internal segments, BF16 seeds, identity, carry and product.
+            const size_t matrices = ctx_.cpStateFp32 ? (3 * segments + 2) * chainBytes
+                : (2 * (segments - 2) + 3) * chainBytes + (segments - 1) * (chainBytes / 2);
             workspaceOffset = static_cast<size_t>(tiling.cpWorkspaceOffset) + matrices +
                 chunkSize * vHeadDim * sizeof(uint16_t);
         }
@@ -245,7 +248,7 @@ private:
             return;
         }
         const uint64_t pairCores = active * ((heads + 1) / 2);
-        const uint64_t byCores = cores / pairCores;
+        const uint64_t byCores = ctx_.cpStateFp32 ? cores / pairCores : 1 + cores / chains;
         const uint64_t byLength = minChunks / CHUNK_FWD_H_CP_MIN_BASE_CHUNKS - 1;
         const uint64_t segments = byCores < byLength ? byCores : byLength;
         if (segments < 3) {
